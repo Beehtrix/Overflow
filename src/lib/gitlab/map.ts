@@ -4,6 +4,7 @@ import type {
   GitHubIssueHistoryEvent,
   GitHubPullRequest,
 } from "@/lib/github/types";
+import { AMBIGUOUS_CLAIM_ASSIGNEE_LOGIN } from "@/lib/github/types";
 import type { GitLabMergeRequest } from "@/lib/gitlab/client";
 import { logField } from "@/lib/webhooks/log-field";
 
@@ -53,13 +54,42 @@ export function normalizeTimestamp(value: string): string {
   return parsed.toISOString();
 }
 
+/**
+ * The claim lock GitLab states, in the same columns the GitHub reconcile
+ * writes (`claimAssigneeLogin` in src/lib/github/client.ts): no assignee is
+ * null, exactly one is that account's login and id, and two or more is the
+ * reserved ambiguous-claim login with no user id, so neither forge credits one
+ * of several assignees by list order.
+ */
+function claimAssignee(object: GitLabIssueObject): {
+  login: string | null;
+  gitHubUserId: number | null;
+} {
+  // `assignees` is the complete list. The singular `assignee` is GitLab's
+  // deprecated alias for an issue with one assignee, so it is read only when
+  // the list itself is absent; a present empty list means unassigned.
+  const assignees = object.assignees ?? (object.assignee ? [object.assignee] : []);
+  if (assignees.length >= 2) {
+    return { login: AMBIGUOUS_CLAIM_ASSIGNEE_LOGIN, gitHubUserId: null };
+  }
+  const only = assignees[0];
+  if (only === undefined) {
+    return { login: null, gitHubUserId: null };
+  }
+  const login = only.username.trim();
+  if (login.length === 0) {
+    return { login: null, gitHubUserId: null };
+  }
+  return { login, gitHubUserId: only.id };
+}
+
 export function toGitHubIssue(
   object: GitLabIssueObject,
   history: GitHubIssueHistoryEvent[],
   comments: GitHubIssueComment[],
   closingPullRequests: GitLabMergeRequest[],
 ): GitHubIssue {
-  const assignee = object.assignees?.[0] ?? object.assignee ?? null;
+  const claim = claimAssignee(object);
   return {
     id: object.id,
     number: object.iid,
@@ -76,8 +106,8 @@ export function toGitHubIssue(
     authorLogin: object.author?.username ?? null,
     authorGitHubUserId: object.author?.id ?? null,
     labels: object.labels ?? [],
-    claimAssigneeGitHubLogin: assignee?.username ?? null,
-    claimAssigneeGitHubUserId: assignee?.id ?? null,
+    claimAssigneeGitHubLogin: claim.login,
+    claimAssigneeGitHubUserId: claim.gitHubUserId,
     // Evidence read fresh by the caller (`issueWithEvidence`), so the
     // issue-embedded shape and the standalone shape cannot drift apart.
     history,
